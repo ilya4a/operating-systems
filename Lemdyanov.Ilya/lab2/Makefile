@@ -5,4 +5,4 @@ all:
 	./build.sh
 
 test: all
-	$(PYTHON) tests/test_fifo.py
+	$(PYTHON) -B -m unittest discover -s tests -v

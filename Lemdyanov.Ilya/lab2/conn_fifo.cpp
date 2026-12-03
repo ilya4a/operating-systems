@@ -1,4 +1,5 @@
 #include "conn.hpp"
+#include "wait_for_io.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -9,7 +10,6 @@
 #include <thread>
 
 #include <fcntl.h>
-#include <poll.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -34,29 +34,6 @@ int OpenFifo(const std::string& path, int mode, Clock::time_point deadline)
         }
         std::this_thread::sleep_for(std::chrono::milliseconds{10});
     }
-}
-
-void WaitForFifo(int fd, short events, Clock::time_point deadline)
-{
-    pollfd descriptor{fd, events, 0};
-    for (;;) {
-        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
-        if (remaining.count() <= 0) {
-            break;
-        }
-
-        const int result = poll(&descriptor, 1, static_cast<int>(remaining.count()));
-        if (result > 0) {
-            return;
-        }
-        if (result == 0) {
-            break;
-        }
-        if (errno != EINTR) {
-            throw std::system_error(errno, std::generic_category(), "poll FIFO");
-        }
-    }
-    throw std::system_error(ETIMEDOUT, std::generic_category(), "poll FIFO");
 }
 
 class FifoConnection final : public Conn {
@@ -103,7 +80,7 @@ public:
         auto* bytes = static_cast<char*>(buffer);
         std::size_t received = 0;
         while (received < count) {
-            WaitForFifo(read_fd_, POLLIN, deadline);
+            WaitForIo(read_fd_, POLLIN, deadline, "poll FIFO");
             const ssize_t result = read(read_fd_, bytes + received, count - received);
             if (result > 0) {
                 received += static_cast<std::size_t>(result);
@@ -125,7 +102,7 @@ public:
         const auto* bytes = static_cast<const char*>(buffer);
         std::size_t sent = 0;
         while (sent < count) {
-            WaitForFifo(write_fd_, POLLOUT, deadline);
+            WaitForIo(write_fd_, POLLOUT, deadline, "poll FIFO");
             const ssize_t result = write(write_fd_, bytes + sent, count - sent);
             if (result > 0) {
                 sent += static_cast<std::size_t>(result);
