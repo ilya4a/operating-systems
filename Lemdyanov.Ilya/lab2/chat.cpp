@@ -1,7 +1,9 @@
 #include "chat.hpp"
 
+#include <array>
 #include <cerrno>
 #include <csignal>
+#include <cstdio>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -17,9 +19,19 @@ using Clock = std::chrono::steady_clock;
 
 enum class InputResult { Line, End, Timeout };
 
+struct InputLine {
+    std::string text;
+    Role role = Role::Host;
+};
+
 class ConsoleInput {
 public:
-    InputResult ReadLine(std::string& line, Clock::time_point deadline)
+    explicit ConsoleInput(int client_terminal)
+        : sources_{{{STDIN_FILENO, Role::Host}, {client_terminal, Role::Client}}}
+    {
+    }
+
+    InputResult ReadLine(InputLine& line, Clock::time_point deadline)
     {
         for (;;) {
             const auto remaining =
@@ -28,25 +40,32 @@ public:
                 return InputResult::Timeout;
             }
 
-            const auto newline = pending_.find('\n');
-            if (newline != std::string::npos) {
-                line = pending_.substr(0, newline);
-                pending_.erase(0, newline + 1);
-                return InputResult::Line;
-            }
-            if (eof_) {
-                if (pending_.empty()) {
+            std::array<pollfd, 2> descriptors{};
+            for (std::size_t offset = 0; offset < sources_.size(); ++offset) {
+                const auto index = (next_ + offset) % sources_.size();
+                auto& source = sources_[index];
+                const auto newline = source.pending.find('\n');
+                if (newline != std::string::npos) {
+                    line = {source.pending.substr(0, newline), source.role};
+                    source.pending.erase(0, newline + 1);
+                    next_ = (index + 1) % sources_.size();
+                    return InputResult::Line;
+                }
+                if (source.eof) {
+                    if (!source.pending.empty()) {
+                        line = {std::exchange(source.pending, {}), source.role};
+                        return InputResult::Line;
+                    }
                     return InputResult::End;
                 }
-                line = std::exchange(pending_, {});
-                return InputResult::Line;
-            }
-            if (pending_.size() > kMaxMessageSize + 64) {
-                throw std::length_error("Слишком длинная строка ввода");
+                if (source.pending.size() > kMaxMessageSize + 64) {
+                    throw std::length_error("Слишком длинная строка ввода");
+                }
+                descriptors[index] = {source.fd, POLLIN, 0};
             }
 
-            pollfd descriptor{STDIN_FILENO, POLLIN, 0};
-            const int ready = poll(&descriptor, 1, static_cast<int>(remaining.count()));
+            const int ready = poll(descriptors.data(), descriptors.size(),
+                                   static_cast<int>(remaining.count()));
             if (ready == 0) {
                 return InputResult::Timeout;
             }
@@ -54,43 +73,62 @@ public:
                 if (errno == EINTR) {
                     continue;
                 }
-                throw std::system_error(errno, std::generic_category(), "poll stdin");
+                throw std::system_error(errno, std::generic_category(), "poll");
             }
 
-            char buffer[4096];
-            const ssize_t count = read(STDIN_FILENO, buffer, sizeof(buffer));
-            if (count > 0) {
-                pending_.append(buffer, static_cast<std::size_t>(count));
-            } else if (count == 0) {
-                eof_ = true;
-            } else if (errno != EINTR && errno != EAGAIN) {
-                throw std::system_error(errno, std::generic_category(), "read stdin");
+            for (std::size_t index = 0; index < sources_.size(); ++index) {
+                if (descriptors[index].revents != 0) {
+                    ReadAvailable(sources_[index], descriptors[index].revents);
+                }
             }
         }
     }
 
 private:
-    std::string pending_;
-    bool eof_ = false;
-};
+    struct Source {
+        int fd;
+        Role role;
+        std::string pending{};
+        bool eof = false;
+    };
 
-std::optional<Message> ParseMessage(const std::string& line)
-{
-    std::istringstream input(line);
-    std::string sender;
-    std::string recipient;
-    std::string text;
-    if (!(input >> sender >> recipient) || !std::getline(input >> std::ws, text) || text.empty() ||
-        text.size() > kMaxMessageSize) {
-        return std::nullopt;
+    static void ReadAvailable(Source& source, short events)
+    {
+        char buffer[4096];
+        const ssize_t count = read(source.fd, buffer, sizeof(buffer));
+        if (count > 0) {
+            source.pending.append(buffer, static_cast<std::size_t>(count));
+        } else if (count == 0 || (errno == EIO && (events & POLLHUP) != 0)) {
+            source.eof = true;
+        } else if (errno != EINTR && errno != EAGAIN) {
+            throw std::system_error(errno, std::generic_category(), "read console");
+        }
     }
 
-    Role role;
-    if (sender == "host") {
-        role = Role::Host;
-    } else if (sender == "client") {
-        role = Role::Client;
-    } else {
+    std::array<Source, 2> sources_;
+    std::size_t next_ = 0;
+};
+
+std::optional<Message> ParseMessage(const InputLine& line, bool shared_console)
+{
+    std::istringstream input(line.text);
+    Role role = line.role;
+    if (shared_console) {
+        std::string sender;
+        input >> sender;
+        if (sender == "host") {
+            role = Role::Host;
+        } else if (sender == "client") {
+            role = Role::Client;
+        } else {
+            return std::nullopt;
+        }
+    }
+
+    std::string recipient;
+    std::string text;
+    if (!(input >> recipient) || !std::getline(input >> std::ws, text) || text.empty() ||
+        text.size() > kMaxMessageSize) {
         return std::nullopt;
     }
 
@@ -139,14 +177,19 @@ void DisplayMessage(const Message& message, Role viewer)
               << message.text << std::endl;
 }
 
-void RunHost(Conn& connection, MessageSync& sync, pid_t child_pid)
+void RunHost(Conn& connection, MessageSync& sync, pid_t child_pid, int client_terminal)
 {
-    std::cout << "Ввод: <host|client> <all|host|client> <текст>. Выход: /quit" << std::endl;
+    const bool shared_console = client_terminal == -1;
+    std::cout << "Ввод: ";
+    if (shared_console) {
+        std::cout << "<host|client> ";
+    }
+    std::cout << "<all|host|client> <текст>. Выход: /quit" << std::endl;
 
-    ConsoleInput input;
+    ConsoleInput input(client_terminal);
     auto last_client_message = Clock::now();
     for (;;) {
-        std::string line;
+        InputLine line;
         const auto result = input.ReadLine(line, last_client_message + kClientIdleTimeout);
         if (result == InputResult::Timeout) {
             std::cerr << "[хост] Клиент не отправлял сообщения одну минуту" << std::endl;
@@ -155,16 +198,23 @@ void RunHost(Conn& connection, MessageSync& sync, pid_t child_pid)
             }
             return;
         }
-        if (result == InputResult::End || line == "/quit") {
+        if (result == InputResult::End || line.text == "/quit") {
             sync.Send(connection, {
                 Role::Host, Recipient::Client, std::chrono::system_clock::now(), {}, MessageKind::Stop,
             });
             return;
         }
 
-        auto message = ParseMessage(line);
+        auto message = ParseMessage(line, shared_console);
         if (!message) {
-            std::cerr << "[хост] Ожидается <host|client> <all|host|client> <текст до 64 КиБ>\n";
+            if (line.role == Role::Client) {
+                if (dprintf(client_terminal, "Ожидается <all|host|client> <текст до 64 КиБ>\n") == -1) {
+                    throw std::system_error(errno, std::generic_category(), "write client terminal");
+                }
+            } else {
+                std::cerr << "Ожидается " << (shared_console ? "<host|client> " : "")
+                          << "<all|host|client> <текст до 64 КиБ>\n";
+            }
             continue;
         }
 
