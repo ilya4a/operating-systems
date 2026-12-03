@@ -1,6 +1,7 @@
 #include "chat.hpp"
 
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <exception>
@@ -8,13 +9,69 @@
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
+#include <thread>
 
 #include <fcntl.h>
+#include <sys/prctl.h>
+#include <sys/signalfd.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 namespace {
+
+class SessionSignals {
+public:
+    SessionSignals()
+    {
+        sigset_t signals;
+        sigemptyset(&signals);
+        sigaddset(&signals, SIGINT);
+        sigaddset(&signals, SIGTERM);
+        sigaddset(&signals, SIGHUP);
+        sigaddset(&signals, SIGCHLD);
+        if (sigprocmask(SIG_BLOCK, &signals, &original_mask_) == -1) {
+            throw std::system_error(errno, std::generic_category(), "sigprocmask");
+        }
+
+        fd_ = signalfd(-1, &signals, SFD_CLOEXEC | SFD_NONBLOCK);
+        if (fd_ == -1) {
+            throw std::system_error(errno, std::generic_category(), "signalfd");
+        }
+    }
+
+    ~SessionSignals()
+    {
+        if (fd_ != -1) {
+            close(fd_);
+        }
+    }
+
+    SessionSignals(const SessionSignals&) = delete;
+    SessionSignals& operator=(const SessionSignals&) = delete;
+
+    int Descriptor() const { return fd_; }
+
+    void PrepareClient(pid_t host_pid)
+    {
+        close(fd_);
+        fd_ = -1;
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) == -1) {
+            throw std::system_error(errno, std::generic_category(), "prctl PR_SET_PDEATHSIG");
+        }
+        if (getppid() != host_pid) {
+            throw std::runtime_error("Хост завершился при запуске клиента");
+        }
+        sigaddset(&original_mask_, SIGINT);
+        if (sigprocmask(SIG_SETMASK, &original_mask_, nullptr) == -1) {
+            throw std::system_error(errno, std::generic_category(), "sigprocmask");
+        }
+    }
+
+private:
+    sigset_t original_mask_{};
+    int fd_ = -1;
+};
 
 class ClientTerminal {
 public:
@@ -70,16 +127,38 @@ private:
     int fd_ = -1;
 };
 
-int WaitForChild(pid_t child_pid)
+void KillChild(pid_t child_pid)
 {
-    int status = 0;
+    if (kill(child_pid, SIGKILL) == -1 && errno != ESRCH) {
+        throw std::system_error(errno, std::generic_category(), "kill SIGKILL");
+    }
+}
+
+pid_t WaitForChildStatus(pid_t child_pid, int& status, int options)
+{
     pid_t result;
     do {
-        result = waitpid(child_pid, &status, 0);
+        result = waitpid(child_pid, &status, options);
     } while (result == -1 && errno == EINTR);
 
     if (result == -1) {
         throw std::system_error(errno, std::generic_category(), "waitpid");
+    }
+    return result;
+}
+
+int WaitForChild(pid_t child_pid)
+{
+    int status = 0;
+    const auto deadline = std::chrono::steady_clock::now() + kOperationTimeout;
+    while (WaitForChildStatus(child_pid, status, WNOHANG) == 0) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            std::cerr << "[хост] Тайм-аут завершения клиента\n";
+            KillChild(child_pid);
+            WaitForChildStatus(child_pid, status, 0);
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
     }
 
     if (WIFEXITED(status)) {
@@ -112,10 +191,15 @@ int main(int argc, char* argv[])
             return EXIT_FAILURE;
         }
         const ClientTerminal terminal(argc == 3 ? argv[2] : nullptr);
+        SessionSignals signals;
+        if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+            throw std::system_error(errno, std::generic_category(), "signal SIGPIPE");
+        }
         auto connection = MakeConnection();
         connection->PrepareBeforeFork();
         MessageSync sync;
 
+        const pid_t host_pid = getpid();
         const pid_t child_pid = fork();
         if (child_pid == -1) {
             throw std::system_error(errno, std::generic_category(), "fork");
@@ -123,6 +207,7 @@ int main(int argc, char* argv[])
 
         if (child_pid == 0) {
             role = Role::Client;
+            signals.PrepareClient(host_pid);
             terminal.AttachClientOutput();
             connection->OpenAfterFork(role);
             RunChild(*connection, sync);
@@ -132,13 +217,10 @@ int main(int argc, char* argv[])
         std::cout << "[хост] Запущен клиент с PID " << child_pid << std::endl;
         try {
             connection->OpenAfterFork(role);
-            RunHost(*connection, sync, child_pid, terminal.Descriptor());
+            RunHost(*connection, sync, child_pid, terminal.Descriptor(), signals.Descriptor());
         } catch (const std::exception& error) {
             std::cerr << "[хост] " << error.what() << '\n';
-            if (kill(child_pid, SIGKILL) == -1 && errno != ESRCH) {
-                std::cerr << "[хост] " << std::system_error(
-                    errno, std::generic_category(), "kill").what() << '\n';
-            }
+            KillChild(child_pid);
             WaitForChild(child_pid);
             return EXIT_FAILURE;
         }

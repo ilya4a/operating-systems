@@ -7,17 +7,19 @@
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
 #include <poll.h>
+#include <sys/signalfd.h>
 #include <unistd.h>
 
 namespace {
 
 using Clock = std::chrono::steady_clock;
 
-enum class InputResult { Line, End, Timeout };
+enum class InputResult { Line, End, Timeout, ClientExited };
 
 struct InputLine {
     std::string text;
@@ -26,27 +28,32 @@ struct InputLine {
 
 class ConsoleInput {
 public:
-    explicit ConsoleInput(int client_terminal)
-        : sources_{{{STDIN_FILENO, Role::Host}, {client_terminal, Role::Client}}}
+    ConsoleInput(int client_terminal, int signal_fd)
+        : sources_{{{STDIN_FILENO, Role::Host}, {client_terminal, Role::Client}}},
+          signal_fd_(signal_fd)
     {
     }
 
     InputResult ReadLine(InputLine& line, Clock::time_point deadline)
     {
         for (;;) {
+            if (const auto event = ReadSessionEvent()) {
+                return *event;
+            }
             const auto remaining =
                 std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
             if (remaining.count() <= 0) {
                 return InputResult::Timeout;
             }
 
-            std::array<pollfd, 2> descriptors{};
+            std::array<pollfd, 3> descriptors{};
             for (std::size_t offset = 0; offset < sources_.size(); ++offset) {
                 const auto index = (next_ + offset) % sources_.size();
                 auto& source = sources_[index];
                 const auto newline = source.pending.find('\n');
                 if (newline != std::string::npos) {
-                    line = {source.pending.substr(0, newline), source.role};
+                    line = {newline <= kMaxLineSize ? source.pending.substr(0, newline) : std::string{},
+                            source.role};
                     source.pending.erase(0, newline + 1);
                     next_ = (index + 1) % sources_.size();
                     return InputResult::Line;
@@ -58,11 +65,15 @@ public:
                     }
                     return InputResult::End;
                 }
-                if (source.pending.size() > kMaxMessageSize + 64) {
-                    throw std::length_error("Слишком длинная строка ввода");
+                if (source.pending.size() > kMaxLineSize) {
+                    source.pending.clear();
+                    source.discarding = true;
+                    line = {{}, source.role};
+                    return InputResult::Line;
                 }
                 descriptors[index] = {source.fd, POLLIN, 0};
             }
+            descriptors.back() = {signal_fd_, POLLIN, 0};
 
             const int ready = poll(descriptors.data(), descriptors.size(),
                                    static_cast<int>(remaining.count()));
@@ -76,6 +87,9 @@ public:
                 throw std::system_error(errno, std::generic_category(), "poll");
             }
 
+            if (descriptors.back().revents != 0) {
+                continue;
+            }
             for (std::size_t index = 0; index < sources_.size(); ++index) {
                 if (descriptors[index].revents != 0) {
                     ReadAvailable(sources_[index], descriptors[index].revents);
@@ -85,19 +99,58 @@ public:
     }
 
 private:
+    static constexpr std::size_t kMaxLineSize = kMaxMessageSize + 64;
+
     struct Source {
         int fd;
         Role role;
         std::string pending{};
         bool eof = false;
+        bool discarding = false;
     };
+
+    std::optional<InputResult> ReadSessionEvent() const
+    {
+        for (;;) {
+            signalfd_siginfo event{};
+            const auto count = read(signal_fd_, &event, sizeof(event));
+            if (count == -1) {
+                if (errno == EAGAIN) {
+                    return std::nullopt;
+                }
+                if (errno == EINTR) {
+                    continue;
+                }
+                throw std::system_error(errno, std::generic_category(), "read signalfd");
+            }
+            if (count != static_cast<ssize_t>(sizeof(event))) {
+                throw std::runtime_error("Неполное событие signalfd");
+            }
+            if (event.ssi_signo != SIGCHLD) {
+                return InputResult::End;
+            }
+            if (event.ssi_code == CLD_EXITED || event.ssi_code == CLD_KILLED ||
+                event.ssi_code == CLD_DUMPED) {
+                return InputResult::ClientExited;
+            }
+        }
+    }
 
     static void ReadAvailable(Source& source, short events)
     {
         char buffer[4096];
         const ssize_t count = read(source.fd, buffer, sizeof(buffer));
         if (count > 0) {
-            source.pending.append(buffer, static_cast<std::size_t>(count));
+            std::string_view input(buffer, static_cast<std::size_t>(count));
+            if (source.discarding) {
+                const auto newline = input.find('\n');
+                if (newline == std::string_view::npos) {
+                    return;
+                }
+                input.remove_prefix(newline + 1);
+                source.discarding = false;
+            }
+            source.pending.append(input);
         } else if (count == 0 || (errno == EIO && (events & POLLHUP) != 0)) {
             source.eof = true;
         } else if (errno != EINTR && errno != EAGAIN) {
@@ -106,6 +159,7 @@ private:
     }
 
     std::array<Source, 2> sources_;
+    int signal_fd_;
     std::size_t next_ = 0;
 };
 
@@ -175,9 +229,13 @@ void DisplayMessage(const Message& message, Role viewer)
     const char* visibility = message.recipient == Recipient::Everyone ? "общее" : "личное";
     std::cout << '[' << participant << "] " << sender << " (" << visibility << "): "
               << message.text << std::endl;
+    if (!std::cout) {
+        throw std::runtime_error("Не удалось вывести сообщение");
+    }
 }
 
-void RunHost(Conn& connection, MessageSync& sync, pid_t child_pid, int client_terminal)
+void RunHost(Conn& connection, MessageSync& sync, pid_t child_pid, int client_terminal,
+             int signal_fd)
 {
     const bool shared_console = client_terminal == -1;
     std::cout << "Ввод: ";
@@ -186,11 +244,14 @@ void RunHost(Conn& connection, MessageSync& sync, pid_t child_pid, int client_te
     }
     std::cout << "<all|host|client> <текст>. Выход: /quit" << std::endl;
 
-    ConsoleInput input(client_terminal);
+    ConsoleInput input(client_terminal, signal_fd);
     auto last_client_message = Clock::now();
     for (;;) {
         InputLine line;
         const auto result = input.ReadLine(line, last_client_message + kClientIdleTimeout);
+        if (result == InputResult::ClientExited) {
+            return;
+        }
         if (result == InputResult::Timeout) {
             std::cerr << "[хост] Клиент не отправлял сообщения одну минуту" << std::endl;
             if (kill(child_pid, SIGKILL) == -1 && errno != ESRCH) {

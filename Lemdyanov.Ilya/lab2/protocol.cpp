@@ -2,6 +2,8 @@
 
 #include "conn.hpp"
 
+#include <array>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 
@@ -9,6 +11,10 @@ namespace {
 
 using Clock = std::chrono::system_clock;
 using Timestamp = std::chrono::duration<std::int64_t, std::milli>;
+
+constexpr std::size_t kTimestampOffset = 3;
+constexpr std::size_t kSizeOffset = kTimestampOffset + sizeof(std::int64_t);
+using Header = std::array<std::uint8_t, kSizeOffset + sizeof(std::uint32_t)>;
 
 }
 
@@ -18,17 +24,17 @@ void WriteMessage(Conn& connection, const Message& message)
         throw std::length_error("Сообщение превышает 64 КиБ");
     }
 
-    const auto sender = static_cast<std::uint8_t>(message.sender);
-    const auto kind = static_cast<std::uint8_t>(message.kind);
-    const auto recipient = static_cast<std::uint8_t>(message.recipient);
+    Header header{
+        static_cast<std::uint8_t>(message.kind),
+        static_cast<std::uint8_t>(message.sender),
+        static_cast<std::uint8_t>(message.recipient),
+    };
     const auto timestamp = std::chrono::duration_cast<Timestamp>(message.sent_at.time_since_epoch()).count();
     const auto size = static_cast<std::uint32_t>(message.text.size());
+    std::memcpy(header.data() + kTimestampOffset, &timestamp, sizeof(timestamp));
+    std::memcpy(header.data() + kSizeOffset, &size, sizeof(size));
 
-    connection.Write(&kind, sizeof(kind));
-    connection.Write(&sender, sizeof(sender));
-    connection.Write(&recipient, sizeof(recipient));
-    connection.Write(&timestamp, sizeof(timestamp));
-    connection.Write(&size, sizeof(size));
+    connection.Write(header.data(), header.size());
     if (size != 0) {
         connection.Write(message.text.data(), size);
     }
@@ -36,21 +42,18 @@ void WriteMessage(Conn& connection, const Message& message)
 
 std::optional<Message> ReadMessage(Conn& connection)
 {
-    std::uint8_t kind;
-    if (!connection.Read(&kind, sizeof(kind))) {
+    Header header;
+    if (!connection.Read(header.data(), header.size())) {
         return std::nullopt;
     }
 
-    std::uint8_t sender;
-    std::uint8_t recipient;
+    const auto kind = header[0];
+    const auto sender = header[1];
+    const auto recipient = header[2];
     std::int64_t timestamp;
     std::uint32_t size;
-    if (!connection.Read(&sender, sizeof(sender)) ||
-        !connection.Read(&recipient, sizeof(recipient)) ||
-        !connection.Read(&timestamp, sizeof(timestamp)) ||
-        !connection.Read(&size, sizeof(size))) {
-        throw std::runtime_error("Неполный заголовок сообщения");
-    }
+    std::memcpy(&timestamp, header.data() + kTimestampOffset, sizeof(timestamp));
+    std::memcpy(&size, header.data() + kSizeOffset, sizeof(size));
 
     if (sender > static_cast<std::uint8_t>(Role::Client) ||
         recipient > static_cast<std::uint8_t>(Recipient::Client)) {

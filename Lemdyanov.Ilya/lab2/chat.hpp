@@ -5,7 +5,8 @@
 
 #include <sys/types.h>
 
-void RunHost(Conn& connection, MessageSync& sync, pid_t child_pid, int client_terminal);
+void RunHost(Conn& connection, MessageSync& sync, pid_t child_pid, int client_terminal,
+             int signal_fd);
 void RunChild(Conn& connection, MessageSync& sync);
 
 bool IsVisibleTo(const Message& message, Role viewer);
