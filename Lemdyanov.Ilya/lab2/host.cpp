@@ -1,4 +1,5 @@
 #include "chat.hpp"
+#include "chat_gui.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -147,13 +148,22 @@ pid_t WaitForChildStatus(pid_t child_pid, int& status, int options)
     return result;
 }
 
-int WaitForChild(pid_t child_pid)
+void ReportStatus(const HostUi* ui, const std::string& message, bool error = false)
+{
+    auto& output = error ? std::cerr : std::cout;
+    output << "[хост] " << message << std::endl;
+    if (ui) {
+        ui->status(message);
+    }
+}
+
+int WaitForChild(pid_t child_pid, const HostUi* ui)
 {
     int status = 0;
     const auto deadline = std::chrono::steady_clock::now() + kOperationTimeout;
     while (WaitForChildStatus(child_pid, status, WNOHANG) == 0) {
         if (std::chrono::steady_clock::now() >= deadline) {
-            std::cerr << "[хост] Тайм-аут завершения клиента\n";
+            ReportStatus(ui, "Тайм-аут завершения клиента", true);
             KillChild(child_pid);
             WaitForChildStatus(child_pid, status, 0);
             break;
@@ -163,14 +173,39 @@ int WaitForChild(pid_t child_pid)
 
     if (WIFEXITED(status)) {
         const int code = WEXITSTATUS(status);
-        std::cout << "[хост] Клиент завершился, код " << code << '\n';
+        ReportStatus(ui, "Клиент завершился, код " + std::to_string(code), code != 0);
         return code;
     }
 
     if (WIFSIGNALED(status)) {
-        std::cerr << "[хост] Клиент завершён сигналом " << WTERMSIG(status) << '\n';
+        ReportStatus(ui, "Клиент завершён сигналом " + std::to_string(WTERMSIG(status)), true);
     }
     return EXIT_FAILURE;
+}
+
+HostResult RunSession(Conn& connection, MessageSync& sync, pid_t child_pid, int client_terminal,
+                      int signal_fd, const HostUi* ui)
+{
+    bool interrupted;
+    try {
+        connection.OpenAfterFork(Role::Host);
+        if (ui) {
+            ui->status("Клиент подключён, PID " + std::to_string(child_pid));
+        }
+        interrupted = RunHost(connection, sync, child_pid, client_terminal, signal_fd, ui);
+    } catch (const std::exception& error) {
+        ReportStatus(ui, error.what(), true);
+        KillChild(child_pid);
+        WaitForChild(child_pid, ui);
+        return {EXIT_FAILURE, false};
+    }
+    return {WaitForChild(child_pid, ui), interrupted};
+}
+
+bool HasEnvironmentValue(const char* name)
+{
+    const char* value = std::getenv(name);
+    return value != nullptr && value[0] != '\0';
 }
 
 }
@@ -180,17 +215,30 @@ int main(int argc, char* argv[])
     Role role = Role::Host;
 
     try {
-        if (argc == 2 && std::string_view(argv[1]) == "--help") {
-            std::cout << "Использование: " << argv[0] << " [--client-tty /dev/pts/N]\n"
-                      << "Для отдельной консоли клиента выполните в ней tty и затем sleep infinity.\n"
-                      << "Передайте путь из tty в --client-tty при запуске хоста.\n";
-            return EXIT_SUCCESS;
+        bool console = false;
+        const char* client_terminal = nullptr;
+        for (int i = 1; i < argc; ++i) {
+            const std::string_view argument = argv[i];
+            if (argument == "--help") {
+                std::cout << "Использование: " << argv[0] << " [--console] [--client-tty /dev/pts/N]\n"
+                          << "По умолчанию хост открывает окно Qt, клиент работает в терминале запуска.\n"
+                          << "Для отдельного терминала выполните в нём tty и sleep infinity,\n"
+                          << "затем передайте путь из tty в --client-tty.\n";
+                return EXIT_SUCCESS;
+            }
+            if (argument == "--console") {
+                console = true;
+            } else if (argument == "--client-tty" && i + 1 < argc && client_terminal == nullptr) {
+                client_terminal = argv[++i];
+            } else {
+                throw std::invalid_argument("Некорректные параметры, см. --help");
+            }
         }
-        if (argc != 1 && (argc != 3 || std::string_view(argv[1]) != "--client-tty")) {
-            std::cerr << "Использование: " << argv[0] << " [--client-tty /dev/pts/N]\n";
-            return EXIT_FAILURE;
+        if (!console && !HasEnvironmentValue("DISPLAY") && !HasEnvironmentValue("WAYLAND_DISPLAY") &&
+            !HasEnvironmentValue("QT_QPA_PLATFORM")) {
+            throw std::runtime_error("Графическая сессия недоступна, для терминала используйте --console");
         }
-        const ClientTerminal terminal(argc == 3 ? argv[2] : nullptr);
+        const ClientTerminal terminal(client_terminal);
         SessionSignals signals;
         if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
             throw std::system_error(errno, std::generic_category(), "signal SIGPIPE");
@@ -215,17 +263,26 @@ int main(int argc, char* argv[])
         }
 
         std::cout << "[хост] Запущен клиент с PID " << child_pid << std::endl;
-        try {
-            connection->OpenAfterFork(role);
-            RunHost(*connection, sync, child_pid, terminal.Descriptor(), signals.Descriptor());
-        } catch (const std::exception& error) {
-            std::cerr << "[хост] " << error.what() << '\n';
-            KillChild(child_pid);
-            WaitForChild(child_pid);
-            return EXIT_FAILURE;
+        if (console) {
+            return RunSession(*connection, sync, child_pid, terminal.Descriptor(),
+                              signals.Descriptor(), nullptr).exit_code;
         }
 
-        return WaitForChild(child_pid);
+        try {
+            const std::string transport = connection->Name();
+            return RunQtHost(argv[0], transport.c_str(), signals.Descriptor(), [&](const HostUi& ui) {
+                const auto result = RunSession(*connection, sync, child_pid, terminal.Descriptor(),
+                                               signals.Descriptor(), &ui);
+                connection.reset();
+                return result;
+            });
+        } catch (...) {
+            if (connection) {
+                KillChild(child_pid);
+                WaitForChild(child_pid, nullptr);
+            }
+            throw;
+        }
     } catch (const std::exception& error) {
         std::cerr << (role == Role::Host ? "[хост] " : "[клиент] ")
                   << error.what() << '\n';

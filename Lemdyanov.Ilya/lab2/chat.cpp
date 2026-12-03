@@ -19,7 +19,7 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-enum class InputResult { Line, End, Timeout, ClientExited };
+enum class InputResult { Line, End, Timeout, ClientExited, HostCommand, Interrupted };
 
 struct InputLine {
     std::string text;
@@ -28,9 +28,11 @@ struct InputLine {
 
 class ConsoleInput {
 public:
-    ConsoleInput(int client_terminal, int signal_fd)
-        : sources_{{{STDIN_FILENO, Role::Host}, {client_terminal, Role::Client}}},
-          signal_fd_(signal_fd)
+    ConsoleInput(int client_terminal, int signal_fd, const HostUi* ui)
+        : sources_{{{ui && client_terminal >= 0 ? client_terminal : STDIN_FILENO,
+                     ui ? Role::Client : Role::Host},
+                    {ui ? -1 : client_terminal, Role::Client}}},
+          signal_fd_(signal_fd), command_fd_(ui ? ui->command_fd : -1)
     {
     }
 
@@ -46,7 +48,7 @@ public:
                 return InputResult::Timeout;
             }
 
-            std::array<pollfd, 3> descriptors{};
+            std::array<pollfd, 4> descriptors{};
             for (std::size_t offset = 0; offset < sources_.size(); ++offset) {
                 const auto index = (next_ + offset) % sources_.size();
                 auto& source = sources_[index];
@@ -73,7 +75,8 @@ public:
                 }
                 descriptors[index] = {source.fd, POLLIN, 0};
             }
-            descriptors.back() = {signal_fd_, POLLIN, 0};
+            descriptors[2] = {signal_fd_, POLLIN, 0};
+            descriptors[3] = {command_fd_, POLLIN, 0};
 
             const int ready = poll(descriptors.data(), descriptors.size(),
                                    static_cast<int>(remaining.count()));
@@ -87,8 +90,11 @@ public:
                 throw std::system_error(errno, std::generic_category(), "poll");
             }
 
-            if (descriptors.back().revents != 0) {
+            if (descriptors[2].revents != 0) {
                 continue;
+            }
+            if (descriptors[3].revents != 0) {
+                return InputResult::HostCommand;
             }
             for (std::size_t index = 0; index < sources_.size(); ++index) {
                 if (descriptors[index].revents != 0) {
@@ -127,7 +133,7 @@ private:
                 throw std::runtime_error("Неполное событие signalfd");
             }
             if (event.ssi_signo != SIGCHLD) {
-                return InputResult::End;
+                return InputResult::Interrupted;
             }
             if (event.ssi_code == CLD_EXITED || event.ssi_code == CLD_KILLED ||
                 event.ssi_code == CLD_DUMPED) {
@@ -160,6 +166,7 @@ private:
 
     std::array<Source, 2> sources_;
     int signal_fd_;
+    int command_fd_;
     std::size_t next_ = 0;
 };
 
@@ -234,42 +241,67 @@ void DisplayMessage(const Message& message, Role viewer)
     }
 }
 
-void RunHost(Conn& connection, MessageSync& sync, pid_t child_pid, int client_terminal,
-             int signal_fd)
+bool RunHost(Conn& connection, MessageSync& sync, pid_t child_pid, int client_terminal,
+             int signal_fd, const HostUi* ui)
 {
-    const bool shared_console = client_terminal == -1;
-    std::cout << "Ввод: ";
-    if (shared_console) {
-        std::cout << "<host|client> ";
+    const bool shared_console = !ui && client_terminal == -1;
+    if (!ui || client_terminal == -1) {
+        std::cout << (ui ? "Ввод клиента: " : "Ввод: ");
+        if (shared_console) {
+            std::cout << "<host|client> ";
+        }
+        std::cout << "<all|host|client> <текст>. Выход: /quit" << std::endl;
     }
-    std::cout << "<all|host|client> <текст>. Выход: /quit" << std::endl;
 
-    ConsoleInput input(client_terminal, signal_fd);
+    const auto stop = [&] {
+        sync.Send(connection, {
+            Role::Host, Recipient::Client, std::chrono::system_clock::now(), {}, MessageKind::Stop,
+        });
+    };
+    const auto display = [&](const Message& message) {
+        if (!ui) {
+            DisplayMessage(message, Role::Host);
+        } else if (IsVisibleTo(message, Role::Host)) {
+            ui->display(message);
+        }
+    };
+
+    ConsoleInput input(client_terminal, signal_fd, ui);
     auto last_client_message = Clock::now();
     for (;;) {
         InputLine line;
         const auto result = input.ReadLine(line, last_client_message + kClientIdleTimeout);
         if (result == InputResult::ClientExited) {
-            return;
+            return false;
         }
         if (result == InputResult::Timeout) {
-            std::cerr << "[хост] Клиент не отправлял сообщения одну минуту" << std::endl;
+            const std::string reason = "Клиент не отправлял сообщения одну минуту";
+            std::cerr << "[хост] " << reason << std::endl;
+            if (ui) {
+                ui->status(reason);
+            }
             if (kill(child_pid, SIGKILL) == -1 && errno != ESRCH) {
                 throw std::system_error(errno, std::generic_category(), "kill SIGKILL");
             }
-            return;
+            return false;
         }
-        if (result == InputResult::End || line.text == "/quit") {
-            sync.Send(connection, {
-                Role::Host, Recipient::Client, std::chrono::system_clock::now(), {}, MessageKind::Stop,
-            });
-            return;
+        if (result == InputResult::End || result == InputResult::Interrupted ||
+            line.text == "/quit") {
+            stop();
+            return result == InputResult::Interrupted;
         }
 
-        auto message = ParseMessage(line, shared_console);
+        auto message = result == InputResult::HostCommand
+                           ? ui->take_command()
+                           : ParseMessage(line, shared_console);
         if (!message) {
+            if (result == InputResult::HostCommand) {
+                stop();
+                return false;
+            }
             if (line.role == Role::Client) {
-                if (dprintf(client_terminal, "Ожидается <all|host|client> <текст до 64 КиБ>\n") == -1) {
+                const int output = client_terminal == -1 ? STDERR_FILENO : client_terminal;
+                if (dprintf(output, "Ожидается <all|host|client> <текст до 64 КиБ>\n") == -1) {
                     throw std::system_error(errno, std::generic_category(), "write client terminal");
                 }
             } else {
@@ -280,7 +312,8 @@ void RunHost(Conn& connection, MessageSync& sync, pid_t child_pid, int client_te
         }
 
         if (message->sender == Role::Host) {
-            DisplayMessage(*message, Role::Host);
+            message->sent_at = std::chrono::system_clock::now();
+            display(*message);
             if (IsVisibleTo(*message, Role::Client)) {
                 sync.Send(connection, *message);
                 ReceiveClientMessage(connection, sync, MessageKind::Acknowledgment);
@@ -291,7 +324,7 @@ void RunHost(Conn& connection, MessageSync& sync, pid_t child_pid, int client_te
             sync.Send(connection, *message);
             const auto reply = ReceiveClientMessage(connection, sync, MessageKind::Chat);
             last_client_message = Clock::now();
-            DisplayMessage(reply, Role::Host);
+            display(reply);
         }
     }
 }

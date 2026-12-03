@@ -41,11 +41,13 @@ def descriptors(pid):
 
 
 class TransportTest(unittest.TestCase):
-    def spawn_host(self, transport, *args):
+    def spawn_host(self, transport, *args, gui=False):
+        parameters = [] if gui else ["--console"]
+        environment = dict(os.environ, QT_QPA_PLATFORM="offscreen") if gui else None
         process = subprocess.Popen(
-            [BIN / f"host_{transport}", *args],
+            [BIN / f"host_{transport}", *parameters, *args],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            start_new_session=True,
+            start_new_session=True, env=environment,
         )
         self.addCleanup(self.close_host, process)
         return process
@@ -60,8 +62,8 @@ class TransportTest(unittest.TestCase):
             os.killpg(process.pid, signal.SIGKILL)
             process.communicate(timeout=6)
 
-    def start_chat(self, transport, *args):
-        process = self.spawn_host(transport, *args)
+    def start_chat(self, transport, *args, gui=False):
+        process = self.spawn_host(transport, *args, gui=gui)
         output = bytearray()
         read_until(process.stdout.fileno(), output, "Выход: /quit")
         child = int(re.search(rb"PID (\d+)", output).group(1))
@@ -238,4 +240,19 @@ class TransportTest(unittest.TestCase):
                 self.assertEqual(process.returncode, 0, errors.decode())
                 self.assertEqual(errors.decode().count("Ожидается"), 2)
                 self.assertIn("[хост] клиент (общее): после-ошибки", output.decode())
+                self.assert_clean(child, resources)
+
+    def test_graphical_host_receives_terminal_client_messages(self):
+        for transport in TRANSPORTS:
+            with self.subTest(transport=transport):
+                process, output, child, resources = self.start_chat(transport, gui=True)
+                send_line(process, "host сообщение-в-окно")
+                read_until(process.stdout.fileno(), output, "[клиент] клиент (личное): сообщение-в-окно")
+                send_line(process, "/quit")
+                read_until(process.stdout.fileno(), output, "Клиент завершился, код 0")
+                self.assertNotIn("[хост] клиент".encode(), output)
+                process.send_signal(signal.SIGTERM)
+                process.wait(timeout=6)
+                _, errors = process.communicate(timeout=5)
+                self.assertEqual(process.returncode, 0, errors.decode())
                 self.assert_clean(child, resources)

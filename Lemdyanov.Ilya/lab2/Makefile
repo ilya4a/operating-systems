@@ -4,5 +4,5 @@ PYTHON ?= python3
 all:
 	./build.sh
 
-test: all
-	$(PYTHON) -B -m unittest discover -s tests -v
+test:
+	PYTHON="$(PYTHON)" ./tests.sh
