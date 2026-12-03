@@ -45,6 +45,7 @@ int main()
     try {
         auto connection = MakeConnection();
         connection->PrepareBeforeFork();
+        MessageSync sync;
 
         const pid_t child_pid = fork();
         if (child_pid == -1) {
@@ -54,14 +55,14 @@ int main()
         if (child_pid == 0) {
             role = Role::Client;
             connection->OpenAfterFork(role);
-            RunChild(*connection);
+            RunChild(*connection, sync);
             return EXIT_SUCCESS;
         }
 
         std::cout << "[хост] Запущен клиент с PID " << child_pid << std::endl;
         try {
             connection->OpenAfterFork(role);
-            RunHost(*connection, child_pid);
+            RunHost(*connection, sync, child_pid);
         } catch (const std::exception& error) {
             std::cerr << "[хост] " << error.what() << '\n';
             if (kill(child_pid, SIGTERM) == -1 && errno != ESRCH) {
