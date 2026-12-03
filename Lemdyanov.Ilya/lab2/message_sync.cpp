@@ -70,3 +70,13 @@ std::optional<Message> MessageSync::Receive(Conn& connection, Role sender)
     }
     return ReadMessage(connection);
 }
+
+std::optional<Message> MessageSync::ReceiveWhileWaitingForInput(Conn& connection)
+{
+    while (sem_wait(&state_->from_host) == -1) {
+        if (errno != EINTR) {
+            throw std::system_error(errno, std::generic_category(), "sem_wait");
+        }
+    }
+    return ReadMessage(connection);
+}

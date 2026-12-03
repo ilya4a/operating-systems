@@ -1,20 +1,34 @@
 #include "chat.hpp"
 
-#include <iostream>
 #include <stdexcept>
 
 void RunChild(Conn& connection, MessageSync& sync)
 {
-    const auto message = sync.Receive(connection, Role::Host);
-    if (!message) {
-        throw std::runtime_error("Хост закрыл связь без сообщения");
-    }
-    std::cout << "[клиент] Получено: " << message->text << std::endl;
+    for (;;) {
+        auto message = sync.ReceiveWhileWaitingForInput(connection);
+        if (!message || message->sender != Role::Host) {
+            throw std::runtime_error("Неожиданное сообщение хоста");
+        }
 
-    sync.Send(connection, {
-        Role::Client,
-        Recipient::Host,
-        std::chrono::system_clock::now(),
-        "Привет от клиента",
-    });
+        switch (message->kind) {
+        case MessageKind::Stop:
+            return;
+        case MessageKind::ClientInput:
+            message->sender = Role::Client;
+            message->sent_at = std::chrono::system_clock::now();
+            message->kind = MessageKind::Chat;
+            DisplayMessage(*message, Role::Client);
+            sync.Send(connection, *message);
+            break;
+        case MessageKind::Chat:
+            DisplayMessage(*message, Role::Client);
+            sync.Send(connection, {
+                Role::Client, Recipient::Host, std::chrono::system_clock::now(), {},
+                MessageKind::Acknowledgment,
+            });
+            break;
+        case MessageKind::Acknowledgment:
+            throw std::runtime_error("Неожиданное подтверждение от хоста");
+        }
+    }
 }

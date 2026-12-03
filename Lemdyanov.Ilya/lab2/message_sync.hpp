@@ -14,6 +14,7 @@ public:
 
     void Send(Conn& connection, const Message& message);
     std::optional<Message> Receive(Conn& connection, Role sender);
+    std::optional<Message> ReceiveWhileWaitingForInput(Conn& connection);
 
 private:
     struct State;

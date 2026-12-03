@@ -7,3 +7,6 @@
 
 void RunHost(Conn& connection, MessageSync& sync, pid_t child_pid);
 void RunChild(Conn& connection, MessageSync& sync);
+
+bool IsVisibleTo(const Message& message, Role viewer);
+void DisplayMessage(const Message& message, Role viewer);
