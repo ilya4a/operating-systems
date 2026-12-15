@@ -4,13 +4,16 @@
 
 #include <array>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
 namespace {
 
 using Clock = std::chrono::system_clock;
-using Timestamp = std::chrono::duration<std::int64_t, std::milli>;
+using Timestamp = Clock::duration;
+static_assert(std::numeric_limits<Timestamp::rep>::is_signed &&
+              std::numeric_limits<Timestamp::rep>::digits <= std::numeric_limits<std::int64_t>::digits);
 
 constexpr std::size_t kTimestampOffset = 3;
 constexpr std::size_t kSizeOffset = kTimestampOffset + sizeof(std::int64_t);
@@ -29,7 +32,7 @@ void WriteMessage(Conn& connection, const Message& message)
         static_cast<std::uint8_t>(message.sender),
         static_cast<std::uint8_t>(message.recipient),
     };
-    const auto timestamp = std::chrono::duration_cast<Timestamp>(message.sent_at.time_since_epoch()).count();
+    const std::int64_t timestamp = message.sent_at.time_since_epoch().count();
     const auto size = static_cast<std::uint32_t>(message.text.size());
     std::memcpy(header.data() + kTimestampOffset, &timestamp, sizeof(timestamp));
     std::memcpy(header.data() + kSizeOffset, &size, sizeof(size));
@@ -66,9 +69,7 @@ std::optional<Message> ReadMessage(Conn& connection)
         throw std::length_error("Сообщение превышает 64 КиБ");
     }
 
-    const Timestamp sent_at{timestamp};
-    if (sent_at < std::chrono::duration_cast<Timestamp>(Clock::duration::min()) ||
-        sent_at > std::chrono::duration_cast<Timestamp>(Clock::duration::max())) {
+    if (timestamp < Timestamp::min().count() || timestamp > Timestamp::max().count()) {
         throw std::runtime_error("Некорректное время отправки");
     }
 
@@ -80,7 +81,7 @@ std::optional<Message> ReadMessage(Conn& connection)
     return Message{
         static_cast<Role>(sender),
         static_cast<Recipient>(recipient),
-        Clock::time_point{std::chrono::duration_cast<Clock::duration>(sent_at)},
+        Clock::time_point{Timestamp{static_cast<Timestamp::rep>(timestamp)}},
         std::move(text),
         static_cast<MessageKind>(kind),
     };

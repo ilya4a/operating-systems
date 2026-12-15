@@ -15,7 +15,6 @@ void RunChild(Conn& connection, MessageSync& sync)
             return;
         case MessageKind::ClientInput:
             message->sender = Role::Client;
-            message->sent_at = std::chrono::system_clock::now();
             message->kind = MessageKind::Chat;
             DisplayMessage(*message, Role::Client);
             sync.Send(connection, *message);

@@ -56,12 +56,20 @@ int main(int argc, char* argv[])
             "Wrong private message");
     Require(text->text().isEmpty(), "Sending must clear the input");
 
-    window.ShowMessage(sent[0]);
-    window.ShowMessage({Role::Client, Recipient::Host, std::chrono::system_clock::now(), "Ответ"});
+    const auto sent_at = std::chrono::system_clock::now();
+    window.ShowMessage({Role::Client, Recipient::Host, sent_at, "Поздний ответ"});
+    window.ShowStatus(QStringLiteral("Обмен продолжается"));
+    window.ShowMessage({Role::Host, Recipient::Everyone, sent_at - std::chrono::seconds{1},
+                        "Раннее сообщение"});
+    window.ShowMessage({Role::Client, Recipient::Host, sent_at, "Метка совпадает"});
     const auto transcript = history->toPlainText();
-    const auto own = transcript.indexOf(QStringLiteral("Вы (общее): Всем привет"));
-    Require(own >= 0 && transcript.indexOf(QStringLiteral("Клиент (личное): Ответ")) > own,
-            "History must preserve the order of the messages");
+    const auto earlier = transcript.indexOf(QStringLiteral("Вы (общее): Раннее сообщение"));
+    const auto later = transcript.indexOf(QStringLiteral("Клиент (личное): Поздний ответ"));
+    Require(earlier >= 0 && later > earlier &&
+                transcript.indexOf(QStringLiteral("Клиент (личное): Метка совпадает")) > later,
+            "History must sort by send time and keep equal timestamps in arrival order");
+    Require(transcript.contains(QStringLiteral("Обмен продолжается")),
+            "Reordering must preserve status messages");
 
     text->setText(QString(40000, QChar(0x044F)));
     send->click();

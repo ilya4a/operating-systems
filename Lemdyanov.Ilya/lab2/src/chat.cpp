@@ -13,6 +13,7 @@
 
 #include <poll.h>
 #include <sys/signalfd.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace {
@@ -24,15 +25,16 @@ enum class InputResult { Line, End, Timeout, ClientExited, HostCommand, Interrup
 struct InputLine {
     std::string text;
     Role role = Role::Host;
+    std::chrono::system_clock::time_point submitted_at{};
 };
 
 class ConsoleInput {
 public:
-    ConsoleInput(int client_terminal, int signal_fd, const HostUi* ui)
+    ConsoleInput(int client_terminal, int signal_fd, pid_t child_pid, const HostUi* ui)
         : sources_{{{ui && client_terminal >= 0 ? client_terminal : STDIN_FILENO,
                      ui ? Role::Client : Role::Host},
                     {ui ? -1 : client_terminal, Role::Client}}},
-          signal_fd_(signal_fd), command_fd_(ui ? ui->command_fd : -1)
+          signal_fd_(signal_fd), child_pid_(child_pid), command_fd_(ui ? ui->command_fd : -1)
     {
     }
 
@@ -55,14 +57,14 @@ public:
                 const auto newline = source.pending.find('\n');
                 if (newline != std::string::npos) {
                     line = {newline <= kMaxLineSize ? source.pending.substr(0, newline) : std::string{},
-                            source.role};
+                            source.role, source.last_read_at};
                     source.pending.erase(0, newline + 1);
                     next_ = (index + 1) % sources_.size();
                     return InputResult::Line;
                 }
                 if (source.eof) {
                     if (!source.pending.empty()) {
-                        line = {std::exchange(source.pending, {}), source.role};
+                        line = {std::exchange(source.pending, {}), source.role, source.last_read_at};
                         return InputResult::Line;
                     }
                     return InputResult::End;
@@ -111,6 +113,7 @@ private:
         int fd;
         Role role;
         std::string pending{};
+        std::chrono::system_clock::time_point last_read_at{};
         bool eof = false;
         bool discarding = false;
     };
@@ -135,8 +138,15 @@ private:
             if (event.ssi_signo != SIGCHLD) {
                 return InputResult::Interrupted;
             }
-            if (event.ssi_code == CLD_EXITED || event.ssi_code == CLD_KILLED ||
-                event.ssi_code == CLD_DUMPED) {
+            siginfo_t status{};
+            int result;
+            do {
+                result = waitid(P_PID, child_pid_, &status, WEXITED | WNOHANG | WNOWAIT);
+            } while (result == -1 && errno == EINTR);
+            if (result == -1) {
+                throw std::system_error(errno, std::generic_category(), "waitid");
+            }
+            if (status.si_pid == child_pid_) {
                 return InputResult::ClientExited;
             }
         }
@@ -147,6 +157,7 @@ private:
         char buffer[4096];
         const ssize_t count = read(source.fd, buffer, sizeof(buffer));
         if (count > 0) {
+            source.last_read_at = std::chrono::system_clock::now();
             std::string_view input(buffer, static_cast<std::size_t>(count));
             if (source.discarding) {
                 const auto newline = input.find('\n');
@@ -166,6 +177,7 @@ private:
 
     std::array<Source, 2> sources_;
     int signal_fd_;
+    pid_t child_pid_;
     int command_fd_;
     std::size_t next_ = 0;
 };
@@ -204,7 +216,7 @@ std::optional<Message> ParseMessage(const InputLine& line, bool shared_console)
         return std::nullopt;
     }
 
-    return Message{role, target, std::chrono::system_clock::now(), std::move(text)};
+    return Message{role, target, line.submitted_at, std::move(text)};
 }
 
 Message ReceiveClientMessage(Conn& connection, MessageSync& sync, MessageKind expected)
@@ -266,7 +278,7 @@ bool RunHost(Conn& connection, MessageSync& sync, pid_t child_pid, int client_te
         }
     };
 
-    ConsoleInput input(client_terminal, signal_fd, ui);
+    ConsoleInput input(client_terminal, signal_fd, child_pid, ui);
     auto last_client_message = Clock::now();
     for (;;) {
         InputLine line;
@@ -312,7 +324,6 @@ bool RunHost(Conn& connection, MessageSync& sync, pid_t child_pid, int client_te
         }
 
         if (message->sender == Role::Host) {
-            message->sent_at = std::chrono::system_clock::now();
             display(*message);
             if (IsVisibleTo(*message, Role::Client)) {
                 sync.Send(connection, *message);

@@ -44,4 +44,15 @@ if(BUILD_TESTING)
     target_link_libraries(test_chat_window PRIVATE ${qt_widgets})
     add_test(NAME chat_window COMMAND test_chat_window)
     set_tests_properties(chat_window PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 10)
+
+    add_executable(test_chat_session tests/test_chat_session.cpp src/chat.cpp src/child.cpp
+                    src/conn_sock.cpp src/message_sync.cpp src/protocol.cpp)
+    set_target_properties(test_chat_session PROPERTIES
+                          RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+    target_include_directories(test_chat_session PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_features(test_chat_session PRIVATE cxx_std_17)
+    target_compile_options(test_chat_session PRIVATE -Wall -Werror)
+    target_link_libraries(test_chat_session PRIVATE Threads::Threads rt)
+    add_test(NAME chat_session COMMAND test_chat_session)
+    set_tests_properties(chat_session PROPERTIES TIMEOUT 12)
 endif()

@@ -5,6 +5,7 @@
 #include <QWidget>
 
 #include <functional>
+#include <vector>
 
 class QCloseEvent;
 class QComboBox;
@@ -26,6 +27,11 @@ protected:
     void closeEvent(QCloseEvent* event) override;
 
 private:
+    struct HistoryEntry {
+        std::chrono::system_clock::time_point sent_at;
+        QString text;
+    };
+
     void Send();
     void EnableInput(bool enabled);
 
@@ -37,6 +43,7 @@ private:
     QLineEdit* text_;
     QPushButton* send_button_;
     QPushButton* close_button_;
+    std::vector<HistoryEntry> history_entries_;
     bool running_ = true;
     bool closing_ = false;
 };

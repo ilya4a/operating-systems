@@ -8,9 +8,12 @@
 #include <QLineEdit>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScrollBar>
+#include <QStringList>
 #include <QTimeZone>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <exception>
 #include <utility>
 
@@ -79,14 +82,38 @@ void ChatWindow::ShowMessage(const Message& message)
     const auto visibility = message.recipient == Recipient::Everyone
                                 ? QStringLiteral("общее")
                                 : QStringLiteral("личное");
-    history_->appendPlainText(QStringLiteral("%1  %2 (%3): %4")
-                                  .arg(time, sender, visibility, QString::fromStdString(message.text)));
+    const auto text = QStringLiteral("%1  %2 (%3): %4")
+                          .arg(time, sender, visibility, QString::fromStdString(message.text));
+    const auto position = std::upper_bound(
+        history_entries_.begin(), history_entries_.end(), message.sent_at,
+        [](auto sent_at, const HistoryEntry& entry) { return sent_at < entry.sent_at; });
+    if (position == history_entries_.end()) {
+        history_entries_.push_back({message.sent_at, text});
+        history_->appendPlainText(text);
+        return;
+    }
+
+    history_entries_.insert(position, {message.sent_at, text});
+    QStringList lines;
+    for (const auto& entry : history_entries_) {
+        lines.append(entry.text);
+    }
+    auto* scroll = history_->verticalScrollBar();
+    const int previous = scroll->value();
+    const bool at_end = previous == scroll->maximum();
+    history_->setPlainText(lines.join(QLatin1Char('\n')));
+    scroll->setValue(at_end ? scroll->maximum() : previous);
 }
 
 void ChatWindow::ShowStatus(const QString& text)
 {
     status_->setText(text);
-    history_->appendPlainText(QStringLiteral("— %1").arg(text));
+    const auto position = history_entries_.empty()
+                              ? std::chrono::system_clock::time_point::min()
+                              : history_entries_.back().sent_at;
+    const auto line = QStringLiteral("— %1").arg(text);
+    history_entries_.push_back({position, line});
+    history_->appendPlainText(line);
 }
 
 void ChatWindow::EnableInput(bool enabled)
